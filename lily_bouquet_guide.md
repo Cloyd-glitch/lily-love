@@ -22,11 +22,17 @@ Each flower has a delay in `FLOWERS`. The `ease()` function slows the opening at
 
 ## 5. Bouquet and atmosphere
 
-`back_parts()` collects stems, leaves and baby's breath. Flowers go over those layers, followed by the paper and ribbon. `Scene.bouquet_grid()` shifts grid rows slightly to make the top sway. `Scene.draw()` adds the moon, stars and falling pollen.
+`back_parts()` collects the fixed leaves and baby's breath. Flowers go over those layers, followed by the paper and ribbon. The trailing lilies are drawn in front of the wrap. `curved_stem()` bends their stems around it. `wind_flower()` bends each flower's petals up and down around its centre. `Scene.bouquet_grid()` also shifts grid rows slightly to make the top sway.
+
+`NightSky` in [night_sky.py](night_sky.py) draws the textured gray moon, shaded rays, planets, nebulae and falling stars. The unlabelled constellation patterns descend with the stars and crossfade on a timer. Their coordinates are stylised for the portrait canvas.
 
 ## 6. Lyrics
 
-`timings()` calculates the start of each line and the pauses between stanzas. `Scene.lyrics()` positions the previous, current and next lines. The current line's pink text is clipped to the elapsed fraction of its duration.
+`timings()` calculates the start of each line and the pauses between stanzas. `Scene.lyrics()` positions up to four lines along the left margin. The current line's pink text is clipped to the elapsed fraction of its duration. A faint stream of stars passes through the lyric area.
+
+## 7. Cursor interaction
+
+`Interaction.move()` records the cursor position and emits small petals along its path. `Interaction.update()` eases each flower toward the cursor. `move_flower()` shifts and tilts each head, while `bend_stem()` keeps its base tied to the wrap.
 
 ## Try a frame
 

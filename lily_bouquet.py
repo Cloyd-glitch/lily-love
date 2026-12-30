@@ -3,9 +3,13 @@
 SPACE pause | R replay | S screenshot | ESC quit
 """
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
+import math
+import random
 import numpy as np
 import pygame
+from night_sky import NightSky
 
 W, H, FPS = 540, 960, 30
 CW, CH = 5, 7                        # size of one letter cell
@@ -47,11 +51,25 @@ LINES = [line for s in STANZAS for line in s.split("\n")]
 FLOWERS = [(150, 205, 76, 0.15, 2.6), (392, 208, 76, 0.85, 3.2),
            (100, 362, 70, 0.70, 1.8), (442, 360, 72, 0.10, 2.2),
            (272, 318, 112, 0.52, 0.5)]
+HANGING_START = len(FLOWERS)
+FLOWERS += [(58, 472, 50, 1.10, 2.8), (480, 490, 49, 0.35, 3.5),
+            (83, 643, 52, 0.85, 4.0), (450, 655, 51, 0.20, 4.4),
+            (328, 438, 54, 0.65, 2.5)]
+TRAIL_CONTROLS = [
+    ((130, 560), (38, 425)), ((410, 555), (510, 445)),
+    ((125, 470), (35, 560)), ((430, 475), (515, 575)),
+    ((300, 530), (350, 460)),
+]
+FLOWER_WARMTH = [0, -8, 5, 0, -4, 8, -5, 4, -7, 10]
 TIE = (270, 592)
 BLOOM_SECONDS, BLOOM_STEPS = 4.5, 120
 SWAY_PIXELS = 6
+ART_BOTTOM = 720
+WIND_RATE, WIND_LIFT = 2.8, 0.27
+FLOWER_REACH, FLOWER_TILT, FOLLOW_SPEED = 30, 0.22, 5.0
+PETAL_LIMIT = 100
 LYRIC_START, LINE_SECONDS, STANZA_PAUSE = 3.0, 3.3, 1.5
-LYRIC_Y, LINE_GAP, SLIDE_SECONDS = 795, 46, 0.45
+LYRIC_LEFT, LYRIC_Y, LINE_GAP, SLIDE_SECONDS = 36, 798, 29, 0.45
 CURRENT_COLOR, HIGHLIGHT_COLOR = (164, 142, 151), (255, 190, 207)
 PREVIOUS_COLOR, NEXT_COLOR = (88, 76, 85), (99, 87, 96)
 
@@ -77,9 +95,10 @@ U, V = [a.ravel() for a in np.meshgrid(np.linspace(0, 1, 54),
                                        np.linspace(-1, 1, 34))]
 
 
-def petal_colors(shade):
+def petal_colors(shade, warmth=0):
     edge = np.clip((np.abs(V) - .63) / .30, 0, 1) + U ** 10 * .85
-    col = mix((178, 24, 74), (239, 103, 146), U * 1.1)
+    col = mix((178, 24 + warmth, 74 - warmth * .4),
+              (239, 103 + warmth, 146 - warmth * .4), U * 1.1)
     col = col * (1 - np.clip(edge, 0, 1))[:, None] \
         + np.array((252, 232, 222)) * np.clip(edge, 0, 1)[:, None]
     rib = (np.abs(V) < 0.09) & (U < 0.88)
@@ -96,8 +115,8 @@ def petal_colors(shade):
 
 
 # odd petals are wide, the others narrow, like a real lily
-PETAL_COLORS = [[petal_colors(1.0 if k % 2 else 0.84) for k in range(6)]
-                for _ in FLOWERS]
+PETAL_COLORS = [[petal_colors(1.0 if k % 2 else 0.84, FLOWER_WARMTH[i % len(FLOWER_WARMTH)])
+                 for k in range(6)] for i in range(len(FLOWERS))]
 
 
 def petal(cx, cy, length, width, angle, curl, colors):
@@ -163,6 +182,18 @@ def stem(x0, y0, x1, y1):
     return pts(x, y, (70, 112, 56), STEM)
 
 
+def curved_stem(end, controls):
+    s = np.linspace(0, 1, 150)
+    a, b = controls
+    # A cubic Bézier curve lets the trailing stems bow around the paper.
+    x = (1 - s) ** 3 * TIE[0] + 3 * (1 - s) ** 2 * s * a[0] \
+        + 3 * (1 - s) * s ** 2 * b[0] + s ** 3 * end[0]
+    y = (1 - s) ** 3 * TIE[1] + 3 * (1 - s) ** 2 * s * a[1] \
+        + 3 * (1 - s) * s ** 2 * b[1] + s ** 3 * end[1]
+    off = np.linspace(-2.5, 2.5, 4)[:, None]
+    return pts(x + off, y + off * 0, (70, 112, 56), STEM)
+
+
 def leaf(angle, length, width, shade):
     a = angle + 0 * U
     half = width * np.sin(np.pi * U) * V
@@ -223,8 +254,11 @@ def ribbon():
     return out
 
 
-STEMS = [stem(f[0], f[1], *TIE) for f in FLOWERS] \
-    + [stem(bx, by, *TIE) for bx, by in BREATH_AT] \
+FLOWER_STEMS = [stem(*TIE, f[0], f[1]) for f in FLOWERS[:HANGING_START]]
+FLOWER_STEMS += [curved_stem(f[:2], controls)
+                 for f, controls in zip(FLOWERS[HANGING_START:], TRAIL_CONTROLS)]
+STEM_WEIGHTS = np.tile(np.linspace(0, 1, 150), 4) ** 2
+STEMS = [stem(bx, by, *TIE) for bx, by in BREATH_AT] \
     + [stem(TIE[0], TIE[1], TIE[0] + d, 685) for d in (-28, -10, 8, 26)]
 WRAP, RIBBON = wrapping(), ribbon()
 
@@ -284,6 +318,68 @@ def overlay_grid(base, layer):
     base[1][mask] = parts[mask]
 
 
+def wind_flower(grid, i, t):
+    cx, cy, size, _, delay = FLOWERS[i]
+    bloom = float(ease((t - delay) / BLOOM_SECONDS))
+    if bloom == 0:
+        return grid
+    phase = t * WIND_RATE + i * 0.85
+    gust = 0.8 + 0.2 * math.sin(t * 0.7 + i)
+    lift = math.sin(phase) * WIND_LIFT * bloom * gust
+    spread = 1 - 0.07 * (1 - math.cos(phase)) * bloom
+    stretch = 1 + 0.06 * math.cos(phase) * bloom
+
+    # Sample the petal grid backwards through a wing-like bend. Both sides
+    # rise and fall together, while the flower's centre stays anchored.
+    radius = size * 1.5 + 20
+    x0, x1 = max(0, int((cx - radius) / CW)), min(GW, int((cx + radius) / CW) + 1)
+    y0, y1 = max(0, int((cy - radius) / CH)), min(GH, int((cy + radius) / CH) + 1)
+    gx, gy = np.meshgrid(np.arange(x0, x1), np.arange(y0, y1))
+    dx, dy = (gx + .5) * CW - cx, (gy + .5) * CH - cy
+    sx = np.rint((cx + dx / spread) / CW - .5).astype(int)
+    sy = np.rint((cy + (dy + np.abs(dx) * lift) / stretch) / CH - .5).astype(int)
+    valid = (sx >= 0) & (sx < GW) & (sy >= 0) & (sy < GH)
+    sx, sy = np.clip(sx, 0, GW - 1), np.clip(sy, 0, GH - 1)
+    colors, parts = grid[0].copy(), grid[1].copy()
+    local = parts[y0:y1, x0:x1]
+    local[local == PETAL] = -1
+    # Keep the stamens and pistil in place above the moving petals.
+    petals = valid & (grid[1][sy, sx] == PETAL) & (local < 0)
+    colors[y0:y1, x0:x1][petals] = grid[0][sy[petals], sx[petals]]
+    local[petals] = PETAL
+    return colors, parts
+
+
+def bend_stem(grid, i, motion):
+    x, y, colors, parts = FLOWER_STEMS[i]
+    dx, dy, _ = motion
+    # The base stays tied to the wrap. The tip follows its own flower.
+    write_points(grid, (x + dx * STEM_WEIGHTS, y + dy * STEM_WEIGHTS, colors, parts))
+
+
+def move_flower(grid, i, motion):
+    dx, dy, tilt = motion
+    if abs(dx) + abs(dy) + abs(tilt) < .001:
+        return grid
+    cx, cy, size, _, _ = FLOWERS[i]
+    radius = size * 1.5 + FLOWER_REACH * 2
+    x0, x1 = max(0, int((cx - radius) / CW)), min(GW, int((cx + radius) / CW) + 1)
+    y0, y1 = max(0, int((cy - radius) / CH)), min(GH, int((cy + radius) / CH) + 1)
+    gx, gy = np.meshgrid(np.arange(x0, x1), np.arange(y0, y1))
+    x, y = (gx + .5) * CW - cx - dx, (gy + .5) * CH - cy - dy
+    # Inverse rotation samples the original head at its new position.
+    c, s = math.cos(tilt), math.sin(tilt)
+    sx = np.rint((cx + c * x + s * y) / CW - .5).astype(int)
+    sy = np.rint((cy - s * x + c * y) / CH - .5).astype(int)
+    valid = (sx >= 0) & (sx < GW) & (sy >= 0) & (sy < GH)
+    sx, sy = np.clip(sx, 0, GW - 1), np.clip(sy, 0, GH - 1)
+    result = empty_grid()
+    colors, parts = result[0][y0:y1, x0:x1], result[1][y0:y1, x0:x1]
+    mask = valid & (grid[1][sy, sx] >= 0)
+    colors[mask], parts[mask] = grid[0][sy[mask], sx[mask]], grid[1][sy[mask], sx[mask]]
+    return result
+
+
 # Tiny 3×5 glyphs sit inside the 5×7 cells. Only letters used by WORDS are needed.
 GLYPHS = {
     "a": "000/110/001/111/111", "b": "100/100/110/101/110",
@@ -300,10 +396,20 @@ GLYPHS = {
 # ---------- drawing ----------
 class Scene:
     def __init__(self):
-        self.serif = pygame.font.SysFont("georgia,dejavuserif", 22, italic=True)
-        self.small = pygame.font.SysFont("georgia,dejavuserif", 14)
+        self.serif = pygame.font.SysFont("georgia,dejavuserif", 17, italic=True)
+        self.small = pygame.font.SysFont("georgia,dejavuserif", 13)
         self.cache = {}
         self.text_cache = {}
+        # Cache letter tiles and their pixel masks for the grid renderer.
+        self.glyph_masks = np.zeros((len(WORDS), max(map(len, WORDS)), CH, CW), dtype=bool)
+        for part, word in enumerate(WORDS):
+            for slot, ch in enumerate(word):
+                tile = self.cell(ch, (255, 255, 255))
+                self.glyph_masks[part, slot] = pygame.surfarray.array3d(tile)[:, :, 0].T == 255
+        self.word_lengths = np.array([len(word) for word in WORDS])
+        self.letter_slots = np.arange(GW)[None, :] + 3 * np.arange(GH)[:, None]
+        self.tile_surface = pygame.Surface((W, GH * CH))
+        self.tile_surface.set_colorkey((0, 0, 0))
         self.back_grid = point_grid(combine(back_parts()))
         self.front_grid = point_grid(WRAP, nearest=True)
         for layer in RIBBON:
@@ -312,14 +418,9 @@ class Scene:
         self.flower_steps = [-1] * len(FLOWERS)
         self.bloom_frames = None
         self.row_y = np.arange(GH) * CH + CH / 2
-        air_rng = np.random.default_rng(73)
-        self.stars = air_rng.random((110, 3)) * (W, 700, 2 * np.pi)
+        self.sky = NightSky(W, H)
+        air_rng = np.random.default_rng(74)
         self.pollen = air_rng.random((45, 3)) * (W, 700, 2 * np.pi)
-        self.glow = pygame.Surface((200, 200))
-        for r in range(100, 0, -3):
-            f = (1 - r / 100) ** 2
-            pygame.draw.circle(self.glow, (int(150 * f), int(88 * f),
-                                           int(20 * f)), (100, 100), r)
 
     def cell(self, ch, color):
         key = (ch, color)
@@ -347,9 +448,16 @@ class Scene:
                 frames.append(flower_grid(i, t))
             self.bloom_frames.append(frames)
 
-    def bouquet_grid(self, t):
-        grid = tuple(a.copy() for a in self.back_grid)
+    def bouquet_grid(self, t, motion=None):
+        if motion is None:
+            motion = np.zeros((len(FLOWERS), 3))
+        grid = empty_grid()
+        for i, offset in enumerate(motion):
+            bend_stem(grid, i, offset)
+        overlay_grid(grid, self.back_grid)
         for i, (_, _, _, _, delay) in enumerate(FLOWERS):
+            if i == HANGING_START:
+                overlay_grid(grid, self.front_grid)
             step = round(float(np.clip((t - delay) / BLOOM_SECONDS, 0, 1)) * BLOOM_STEPS)
             if self.bloom_frames is not None:
                 layer = self.bloom_frames[i][step]
@@ -360,8 +468,8 @@ class Scene:
                 layer = self.flower_grids[i]
             else:
                 layer = self.flower_grids[i]
-            overlay_grid(grid, layer)
-        overlay_grid(grid, self.front_grid)
+            head = wind_flower(layer, i, t)
+            overlay_grid(grid, move_flower(head, i, motion[i]))
 
         # Shift whole grid rows by cells. This keeps the letters on the grid
         # and avoids rebuilding thousands of static points every frame.
@@ -376,28 +484,33 @@ class Scene:
         return colors, parts
 
     def draw_grid(self, screen, grid):
-        grid_col, grid_part = grid
-        grid_col = (grid_col.reshape(-1, 3) >> 3) << 3
-        grid_part = grid_part.ravel()
-        cells = np.nonzero(grid_part >= 0)[0]
-        blits = []
-        cell_surface = self.cell
-        for c, p, rgb in zip(cells.tolist(), grid_part[cells].tolist(),
-                             grid_col[cells].tolist()):
-            cy, cx = divmod(c, GW)
-            word = WORDS[p]
-            ch = word[(cx + cy * 3) % len(word)]
-            blits.append((cell_surface(ch, tuple(rgb)), (cx * CW, cy * CH)))
-        screen.blits(blits, False)
+        colors, parts = grid
+        colors = (colors >> 3) << 3
+        safe_parts = np.maximum(parts, 0)
+        slots = self.letter_slots % self.word_lengths[safe_parts]
+        glyphs = self.glyph_masks[safe_parts, slots]
+        base = (colors * .60).astype(np.uint8)
+        bright = np.minimum(255, colors * 1.15 + 25).astype(np.uint8)
+        tiles = np.where(glyphs[..., None], bright[:, :, None, None, :],
+                         base[:, :, None, None, :])
+        tiles[parts < 0] = 0
+        pixels = tiles.transpose(0, 2, 1, 3, 4).reshape(GH * CH, W, 3)
+        pygame.surfarray.blit_array(self.tile_surface, pixels.transpose(1, 0, 2))
+        screen.blit(self.tile_surface, (0, 0))
 
-    def draw(self, screen, t):
-        screen.fill((8, 6, 10))
-        screen.blit(self.glow, (-30, -30), special_flags=pygame.BLEND_ADD)
-        pygame.draw.circle(screen, (255, 214, 110), (70, 70), 15)
-        for x, y, p in self.stars:
-            g = int(60 + 50 * np.sin(t * 2 + p))
-            screen.fill((g, g, g + 20), (x, y, 2, 2))
-        self.draw_grid(screen, self.bouquet_grid(t))
+    def draw_sky(self, screen, t):
+        self.sky.draw(screen, t)
+
+    def draw_bouquet(self, screen, t, motion=None):
+        grid = self.bouquet_grid(t, motion)
+        previous_clip = screen.get_clip()
+        screen.set_clip((0, 0, W, ART_BOTTOM))
+        self.draw_grid(screen, grid)
+        screen.set_clip(previous_clip)
+
+    def draw(self, screen, t, motion=None):
+        self.draw_sky(screen, t)
+        self.draw_bouquet(screen, t, motion)
 
         for x, y, p in self.pollen:
             px = x + np.sin(t + p) * 14
@@ -408,16 +521,17 @@ class Scene:
         key = (font, s, color)
         if key not in self.text_cache:
             img = font.render(s, True, color)
-            if img.get_width() > W - 30:
-                k = (W - 30) / img.get_width()
+            max_width = W - 2 * LYRIC_LEFT
+            if img.get_width() > max_width:
+                k = max_width / img.get_width()
                 img = pygame.transform.smoothscale(
-                    img, (W - 30, max(1, int(img.get_height() * k))))
+                    img, (max_width, max(1, int(img.get_height() * k))))
             self.text_cache[key] = img
         return self.text_cache[key]
 
     def text(self, screen, font, s, y, color, sweep=None):
         img = self.text_image(font, s, color)
-        pos = img.get_rect(center=(W // 2, y))
+        pos = img.get_rect(midleft=(LYRIC_LEFT, y))
         screen.blit(img, pos)
         if sweep is not None:
             hot = self.text_image(font, s, HIGHLIGHT_COLOR)
@@ -427,7 +541,8 @@ class Scene:
         i = int(np.searchsorted(starts, t, side="right")) - 1
         if i >= 0:
             slide = (1 - ease((t - starts[i]) / SLIDE_SECONDS)) * LINE_GAP
-            for off, color in ((-1, PREVIOUS_COLOR), (0, CURRENT_COLOR), (1, NEXT_COLOR)):
+            for off, color in ((-1, PREVIOUS_COLOR), (0, CURRENT_COLOR),
+                               (1, NEXT_COLOR), (2, PREVIOUS_COLOR)):
                 j = i + off
                 if 0 <= j < len(LINES):
                     sweep = None
@@ -482,9 +597,112 @@ def viewport(size):
     return pygame.Rect((width - w) // 2, (height - h) // 2, w, h)
 
 
-def render_frame(scene, canvas, t, starts, lengths):
-    scene.draw(canvas, t)
+def canvas_position(pos, rect):
+    return ((pos[0] - rect.x) * W / rect.width,
+            (pos[1] - rect.y) * H / rect.height)
+
+
+@dataclass
+class FallingPetal:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    angle: float
+    spin: float
+    life: float
+    size: int
+    age: float = 0
+
+
+class Interaction:
+    def __init__(self):
+        self.rng = random.Random(42)
+        self.sprites = []
+        for size in (0.5, 0.75, 1.05):
+            leaf = pygame.Surface((24, 28), pygame.SRCALPHA)
+            pygame.draw.polygon(leaf, (211, 69, 115), [
+                (5, 3), (13, 5), (19, 11), (19, 17), (14, 23), (9, 25),
+                (10, 18), (5, 13), (3, 8)])
+            pygame.draw.polygon(leaf, (251, 155, 177), [
+                (5, 3), (13, 6), (17, 11), (12, 9), (7, 8)])
+            pygame.draw.line(leaf, (155, 39, 78), (7, 7), (13, 21), 1)
+            leaf = pygame.transform.scale(leaf, (round(24 * size), round(28 * size)))
+            self.sprites.append([pygame.transform.rotate(leaf, a) for a in range(0, 360, 15)])
+        self.reset()
+
+    def reset(self):
+        self.flowers = np.zeros((len(FLOWERS), 3))
+        self.pointer = None
+        self.last_pos = None
+        self.petals = []
+
+    def leave(self):
+        self.pointer = None
+        self.last_pos = None
+
+    def move(self, pos, inside):
+        x, y = pos
+        if not inside:
+            self.leave()
+            return
+        self.pointer = pos
+        if self.last_pos is None:
+            self.last_pos = pos
+            self.drop(x, y)
+            return
+        ax, ay = self.last_pos
+        distance = math.hypot(x - ax, y - ay)
+        count = min(8, int(distance / 10))
+        if not count:
+            return
+        for n in range(1, count + 1):
+            f = n / count
+            self.drop(ax + (x - ax) * f, ay + (y - ay) * f)
+        self.last_pos = pos
+
+    def drop(self, x, y):
+        r = self.rng
+        self.petals.append(FallingPetal(x, y, r.uniform(-24, 24), r.uniform(10, 32),
+                                        r.uniform(0, 360), r.uniform(-130, 130),
+                                        r.uniform(1.8, 3.1), r.randrange(3)))
+        if len(self.petals) > PETAL_LIMIT:
+            del self.petals[0]
+
+    def update(self, dt):
+        for i, (cx, cy, size, _, _) in enumerate(FLOWERS):
+            target = np.zeros(3)
+            if self.pointer is not None:
+                dx, dy = self.pointer[0] - cx, self.pointer[1] - cy
+                distance = math.hypot(dx, dy)
+                if distance > 0:
+                    reach = min(FLOWER_REACH * (size / 90) ** .35, distance * .18)
+                    target[:] = (dx / distance * reach, dy / distance * reach * .7,
+                                 math.tanh(dx / 180) * FLOWER_TILT)
+            # Each flower has a slightly different response time.
+            follow = 1 - math.exp(-FOLLOW_SPEED * (.8 + .09 * i) * dt)
+            self.flowers[i] += (target - self.flowers[i]) * follow
+        for p in self.petals:
+            p.age += dt
+            p.x += (p.vx + 15 * math.sin(p.age * 3 + p.angle * .02)) * dt
+            p.y += p.vy * dt
+            p.vy += 38 * dt
+            p.angle += p.spin * dt
+        self.petals = [p for p in self.petals if p.age < p.life and p.y < H + 30]
+
+    def draw(self, screen):
+        for p in self.petals:
+            image = self.sprites[p.size][int(p.angle % 360 / 15)]
+            image.set_alpha(int(255 * min(1, (p.life - p.age) / .6)))
+            screen.blit(image, image.get_rect(center=(round(p.x), round(p.y))))
+
+
+def render_frame(scene, canvas, t, starts, lengths, interaction=None):
+    scene.draw(canvas, t, interaction.flowers if interaction else None)
+    if interaction:
+        interaction.draw(canvas)
     scene.lyrics(canvas, t, starts, lengths)
+    scene.sky.draw_lyric_stars(canvas, t, ART_BOTTOM)
 
 
 def main():
@@ -516,6 +734,7 @@ def main():
     print("Preparing bloom animation...")
     scene.prepare_blooms()
     clock = pygame.time.Clock()
+    interaction = Interaction()
     starts, lengths = timings(voices)
     t, spoken, paused, running = 0.0, -1, False, True
     if song:
@@ -527,12 +746,20 @@ def main():
         for e in pygame.event.get():
             if e.type == pygame.QUIT:
                 running = False
+            if e.type == pygame.MOUSEMOTION:
+                if not paused:
+                    rect = viewport(window.get_size())
+                    interaction.move(canvas_position(e.pos, rect), rect.collidepoint(e.pos))
+                continue
+            if e.type == pygame.WINDOWLEAVE:
+                interaction.leave()
             if e.type != pygame.KEYDOWN:
                 continue
             if e.key == pygame.K_ESCAPE:
                 running = False
             elif e.key == pygame.K_SPACE:
                 paused = not paused
+                interaction.last_pos = None
                 if pygame.mixer.get_init():
                     if paused:
                         pygame.mixer.pause()
@@ -542,6 +769,7 @@ def main():
                         pygame.mixer.music.unpause()
             elif e.key == pygame.K_r:
                 t, spoken, paused = 0.0, -1, False
+                interaction.reset()
                 if pygame.mixer.get_init():
                     pygame.mixer.stop()
                     pygame.mixer.unpause()
@@ -552,13 +780,15 @@ def main():
         if not running:
             break
         if not paused:
-            t += min(dt, 0.1)
+            step = min(dt, 0.1)
+            t += step
+            interaction.update(step)
         i = int(np.searchsorted(starts, t, side="right")) - 1
         if i > spoken:
             spoken = i
             if voices[i]:
                 voices[i].play()
-        render_frame(scene, canvas, t, starts, lengths)
+        render_frame(scene, canvas, t, starts, lengths, interaction)
         if screenshot:
             pygame.image.save(canvas, str(here / "lily_shot.png"))
         rect = viewport(window.get_size())

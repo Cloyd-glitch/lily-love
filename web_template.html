@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#08060a">
+<title>Love-Lily</title>
+<style>
+* { box-sizing: border-box }
+html, body { margin: 0; min-height: 100%; background: #08060a; color: #e9c4d1 }
+body { min-height: 100dvh; display: flex; flex-direction: column; align-items: center;
+       justify-content: center; font: 14px system-ui, sans-serif }
+main { position: relative; width: min(100vw, calc((100dvh - 48px) * .5625)); flex: none }
+canvas { display: block; width: 100%; height: auto; touch-action: none; }
+.welcome { position: absolute; inset: 0; display: grid; place-content: center; text-align: center;
+           padding: 24px; background: #08060ab8; }
+.welcome[hidden] { display: none }
+h1 { margin: 0 0 8px; font: italic 36px Georgia, serif; color: #ffd4e1 }
+.welcome p { margin: 0 0 22px; color: #dfb5c5; line-height: 1.5 }
+button { border: 1px solid #694352; border-radius: 999px; background: #25151e;
+         color: #ffd4e1; padding: 9px 16px; cursor: pointer; font: inherit }
+button:focus-visible { outline: 2px solid #ffd4e1; outline-offset: 2px }
+button:disabled { opacity: .5; cursor: wait }
+nav { height: 48px; display: flex; align-items: center; justify-content: center; gap: 8px }
+nav button { padding: 5px 13px; font-size: 12px }
+</style>
+</head>
+<body>
+<main>
+  <canvas id="art" width="540" height="960" aria-label="Animated lily bouquet and Love-Lily poem"></canvas>
+  <section class="welcome" id="welcome">
+    <h1>Love-Lily</h1>
+    <p>A bouquet beneath the stars.<br>Move or touch the flowers as it plays.</p>
+    <button id="open" disabled>Loading…</button>
+  </section>
+</main>
+<nav aria-label="Playback controls">
+  <button id="pause" disabled>Pause</button>
+  <button id="replay" disabled>Replay</button>
+</nav>
+<script>
+const D = /*__LILY_DATA__*/;
+const canvas = document.getElementById('art');
+const ctx = canvas.getContext('2d');
+const welcome = document.getElementById('welcome');
+const openButton = document.getElementById('open');
+const pauseButton = document.getElementById('pause');
+const replayButton = document.getElementById('replay');
+const W = D.width, H = D.height, A = D.artBottom;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const smooth = v => { v = clamp(v, 0, 1); return v*v*(3-2*v); };
+const load = src => new Promise((resolve, reject) => {
+  const img = new Image(); img.onload = () => resolve(img); img.onerror = reject; img.src = src;
+});
+let images, playing = false, started = false, t = 0, last = 0, pointer = null, trailPos = null;
+let petals = [], motion = D.flowers.map(() => [0, 0, 0]);
+let seed = 73;
+function random() { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+const stars = Array.from({length: 135}, () => Array.from({length: 5}, random));
+const lyricStars = Array.from({length: 34}, () => Array.from({length: 4}, random));
+const tiles = new Map();
+function tile(part, color, x, y) {
+  const word = D.words[part], ch = word[(x + y * 3) % word.length];
+  const key = ch + ':' + color.join(',');
+  let tile = tiles.get(key);
+  if (!tile) {
+    tile = document.createElement('canvas'); tile.width = 5; tile.height = 7;
+    const c = tile.getContext('2d');
+    c.fillStyle = 'rgb(' + color.map(v => Math.floor(v*.6)).join(',') + ')';
+    c.fillRect(0, 0, 5, 7);
+    c.fillStyle = 'rgb(' + color.map(v => Math.min(255, Math.floor(v*1.15)+25)).join(',') + ')';
+    D.glyphs[ch].split('/').forEach((row, j) => {
+      [...row].forEach((p, i) => { if (p === '1') c.fillRect(i+1, j+1, 1, 1); });
+    });
+    tiles.set(key, tile);
+  }
+  ctx.drawImage(tile, x*5, y*7);
+}
+function star(x, y, r, brightness) {
+  ctx.fillStyle = 'rgba(208,217,239,' + brightness + ')';
+  if (r < 2) { ctx.fillRect(Math.round(x), Math.round(y), 1, 1); return; }
+  ctx.beginPath(); ctx.moveTo(x,y-r); ctx.lineTo(x+1,y-1); ctx.lineTo(x+r,y);
+  ctx.lineTo(x+1,y+1); ctx.lineTo(x,y+r); ctx.lineTo(x-1,y+1);
+  ctx.lineTo(x-r,y); ctx.lineTo(x-1,y-1); ctx.closePath(); ctx.fill();
+}
+function sky(time) {
+  ctx.drawImage(images.background, 0, 0);
+  for (const [x,y,p,size,speed] of stars) {
+    const xx = (x*W + 9*Math.sin(time*.6+p*6.28) + W) % W;
+    const yy = (y*H + time*(12+speed*42)) % H;
+    star(xx, yy, 1+size*3, .4+.5*Math.sin(time*2+p*6.28)**2);
+  }
+  const index = Math.floor(time / D.constellationSeconds);
+  const phase = time % D.constellationSeconds;
+  const fade = clamp((phase - D.constellationSeconds + D.constellationFade) / D.constellationFade, 0, 1);
+  constellation(index, time, 1-fade);
+  if (fade) constellation(index+1, time, fade);
+  ctx.drawImage(images.objects, 0, 0);
+}
+function constellation(index, time, opacity) {
+  const [, points, edges] = D.constellations[index % D.constellations.length];
+  const age = time - index*D.constellationSeconds;
+  const top = -30 + age*10, left = 108 + 24*Math.sin(time*.13+index*1.2);
+  const pos = points.map(([x,y]) => [left+x*315, top+y*115]);
+  ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(130,157,194,' + (.35*opacity) + ')';
+  for (const [a,b] of edges) {
+    ctx.beginPath(); ctx.moveTo(...pos[a]); ctx.lineTo(...pos[b]); ctx.stroke();
+  }
+  for (const [x,y] of pos) {
+    ctx.strokeStyle = 'rgba(144,172,211,' + (.4*opacity) + ')';
+    ctx.beginPath(); ctx.moveTo(x-2,y-9); ctx.lineTo(x,y); ctx.stroke();
+    star(x,y,3,.9*opacity);
+  }
+}
+function stemPoint(i, s) {
+  const [cx,cy] = D.flowers[i], [tx,ty] = D.tie;
+  if (i < D.hangingStart) return [tx+(cx-tx)*s, ty+(cy-ty)*s];
+  const [a,b] = D.controls[i-D.hangingStart], u = 1-s;
+  return [u*u*u*tx+3*u*u*s*a[0]+3*u*s*s*b[0]+s*s*s*cx,
+          u*u*u*ty+3*u*u*s*a[1]+3*u*s*s*b[1]+s*s*s*cy];
+}
+function stems() {
+  const cells = new Set();
+  for (let i=0; i<D.flowers.length; i++) {
+    for (let j=0; j<150; j++) {
+      const s=j/149, [x,y]=stemPoint(i,s), w=s*s;
+      const xx=x+motion[i][0]*w, yy=y+motion[i][1]*w;
+      for (const off of [-2.5,-.83,.83,2.5]) {
+        const gx=Math.floor((xx+off)/5), gy=Math.floor(yy/7);
+        if (gx>=0 && gx<108 && gy>=0 && gy<103) cells.add(gy*108+gx);
+      }
+    }
+  }
+  for (const id of cells) tile(3, [64,112,56], id%108, Math.floor(id/108));
+}
+function flower(i, time) {
+  const [cx,cy,,,delay] = D.flowers[i], [dx,dy,tilt] = motion[i];
+  const bloom = clamp((time-delay)/4.5, 0, 1);
+  const frame = Math.round(bloom*(D.frames-1)), atlas = D.atlases[i];
+  const [x,y,w,h] = atlas.rect, col = frame%D.columns, row = Math.floor(frame/D.columns);
+  const wind = Math.sin(time*2.8+i*.85)*smooth(bloom);
+  ctx.save(); ctx.translate(cx+dx,cy+dy); ctx.rotate(tilt + wind*.035);
+  ctx.scale(1-.025*Math.abs(wind), 1+.055*wind);
+  ctx.drawImage(images.atlases[i], col*w,row*h,w,h, x-cx,y-cy,w,h);
+  ctx.restore();
+}
+function bouquet(time) {
+  ctx.save(); ctx.beginPath(); ctx.rect(0,0,W,A); ctx.clip();
+  stems(); ctx.drawImage(images.back,0,0);
+  for (let i=0; i<D.flowers.length; i++) {
+    if (i === D.hangingStart) ctx.drawImage(images.front,0,0);
+    flower(i,time);
+  }
+  ctx.restore();
+}
+function update(dt) {
+  for (let i=0; i<D.flowers.length; i++) {
+    const [cx,cy,size] = D.flowers[i], target=[0,0,0];
+    if (pointer) {
+      const dx=pointer[0]-cx, dy=pointer[1]-cy, d=Math.hypot(dx,dy);
+      if (d>0) {
+        const reach=Math.min(30*(size/90)**.35,d*.18);
+        target[0]=dx/d*reach; target[1]=dy/d*reach*.7; target[2]=Math.tanh(dx/180)*.22;
+      }
+    }
+    const f=1-Math.exp(-5*(.8+.09*i)*dt);
+    for (let k=0; k<3; k++) motion[i][k]+=(target[k]-motion[i][k])*f;
+  }
+  for (const p of petals) {
+    p.age+=dt; p.x+=(p.vx+15*Math.sin(p.age*3+p.angle*.02))*dt;
+    p.y+=p.vy*dt; p.vy+=38*dt; p.angle+=p.spin*dt;
+  }
+  petals=petals.filter(p => p.age<p.life && p.y<H+30);
+}
+function drawPetals() {
+  for (const p of petals) {
+    ctx.save(); ctx.translate(p.x,p.y); ctx.rotate(p.angle);
+    ctx.globalAlpha=clamp((p.life-p.age)/.6,0,1);
+    ctx.fillStyle='#e6789e'; ctx.beginPath(); ctx.moveTo(-p.size,-p.size);
+    ctx.quadraticCurveTo(p.size*1.6,-p.size*.5,p.size*.4,p.size);
+    ctx.quadraticCurveTo(-p.size*.2,0,-p.size,-p.size); ctx.fill(); ctx.restore();
+  }
+}
+function textLine(s, y, color, sweep) {
+  ctx.save(); ctx.font='italic 17px Georgia, serif'; ctx.textBaseline='middle';
+  const width=ctx.measureText(s).width, scale=Math.min(1,(W-72)/width);
+  ctx.translate(36,y); ctx.scale(scale,scale); ctx.fillStyle=color; ctx.fillText(s,0,0);
+  if (sweep !== undefined) {
+    ctx.beginPath(); ctx.rect(0,-20,width*clamp(sweep,0,1),40); ctx.clip();
+    ctx.fillStyle='#ffbecf'; ctx.fillText(s,0,0);
+  }
+  ctx.restore();
+}
+function lyrics(time) {
+  let i=-1; while (i+1<D.starts.length && D.starts[i+1]<=time) i++;
+  if (i>=0) {
+    const slide=(1-smooth((time-D.starts[i])/.45))*29;
+    for (const off of [-1,0,1,2]) {
+      const j=i+off; if (j<0 || j>=D.lines.length) continue;
+      const color=off===0?'#a48e97':off===1?'#635760':'#584c55';
+      textLine(D.lines[j],798+off*29+slide,color,off===0?(time-D.starts[i])/D.lengths[i]:undefined);
+    }
+  }
+  ctx.font='13px Georgia, serif'; ctx.textBaseline='middle'; ctx.fillStyle='#aa828c';
+  ctx.fillText('Love-Lily  ·  Dante Gabriel Rossetti',36,925);
+  for (const [x,y,p,s] of lyricStars) {
+    const yy=A+(y*(H-A)+time*(9+s*16))%(H-A);
+    star(x*W+8*Math.sin(time*.6+p*6),yy,1,.18+.13*Math.sin(time*1.8+p*6)**2);
+  }
+}
+function render() {
+  ctx.imageSmoothingEnabled=false;
+  sky(t); bouquet(t); drawPetals(); lyrics(t);
+}
+function loop(now) {
+  const dt=last?Math.min((now-last)/1000,.1):0; last=now;
+  if (playing) { t+=dt; update(dt); render(); }
+  requestAnimationFrame(loop);
+}
+function drop(x,y) {
+  petals.push({x,y,vx:(random()-.5)*48,vy:10+random()*22,angle:random()*6.28,
+               spin:(random()-.5)*3,life:1.8+random()*1.3,age:0,size:5+random()*5});
+  if (petals.length>100) petals.shift();
+}
+function move(e) {
+  if (!playing) return;
+  const r=canvas.getBoundingClientRect();
+  const x=(e.clientX-r.left)*W/r.width, y=(e.clientY-r.top)*H/r.height;
+  if (x<0 || x>W || y<0 || y>H) { pointer=null; trailPos=null; return; }
+  pointer=[x,y];
+  if (!trailPos) { trailPos=[x,y]; drop(x,y); return; }
+  const [ax,ay]=trailPos, d=Math.hypot(x-ax,y-ay), n=Math.min(8,Math.floor(d/10));
+  if (n) { for (let j=1;j<=n;j++) drop(ax+(x-ax)*j/n,ay+(y-ay)*j/n); trailPos=[x,y]; }
+}
+function leave() { pointer=null; trailPos=null; }
+canvas.addEventListener('pointermove', move);
+canvas.addEventListener('pointerdown', e => { move(e); if (e.pointerType==='touch') canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointerup', e => { if (e.pointerType==='touch') leave(); });
+canvas.addEventListener('pointercancel', leave);
+canvas.addEventListener('pointerleave', leave);
+function toggle() {
+  if (!started) return;
+  playing=!playing; pauseButton.textContent=playing?'Pause':'Resume'; trailPos=null;
+}
+function restart() {
+  t=0; petals=[]; motion=D.flowers.map(()=>[0,0,0]); leave();
+  started=true; playing=true; welcome.hidden=true;
+  pauseButton.disabled=false; replayButton.disabled=false; pauseButton.textContent='Pause'; render();
+}
+openButton.addEventListener('click', restart);
+pauseButton.addEventListener('click', toggle);
+replayButton.addEventListener('click', restart);
+document.addEventListener('keydown', e => {
+  if (e.code==='Space' && started && e.target.tagName!=='BUTTON') { e.preventDefault(); toggle(); }
+  if (e.key.toLowerCase()==='r' && started) restart();
+});
+Promise.all([load(D.background),load(D.objects),load(D.back),load(D.front),
+             ...D.atlases.map(a=>load(a.image))]).then(([background,objects,back,front,...atlases]) => {
+  images={background,objects,back,front,atlases}; render();
+  openButton.disabled=false; openButton.textContent='Open the bouquet'; requestAnimationFrame(loop);
+}).catch(() => { openButton.textContent='Could not load the bouquet'; });
+</script>
+</body>
+</html>
